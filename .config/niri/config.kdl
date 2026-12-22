@@ -45,6 +45,12 @@ layout {
     }
 }
 
+layer-rule {
+    match namespace="^notifications$"
+    match layer="top"
+    opacity 0.7
+}
+
 window-rule {
     match is-focused=true
     opacity 1.0
@@ -52,7 +58,7 @@ window-rule {
 
 window-rule {
     match is-focused=false
-    opacity 0.6
+    opacity 0.5
 }
 
 window-rule {
@@ -106,10 +112,10 @@ binds {
     Mod+Return { focus-window-previous; }
     Mod+J { focus-window-down-or-column-right; }
     Mod+K { focus-window-up-or-column-left; }
-    Mod+Shift+J { move-window-to-workspace-down; }
-    Mod+Shift+K { move-window-to-workspace-up; }
-    Mod+Control+J { move-window-to-workspace-down focus=false; }
-    Mod+Control+K { move-window-to-workspace-up focus=false; }
+    Mod+Shift+J { move-window-to-workspace-down focus=false; }
+    Mod+Shift+K { move-window-to-workspace-up focus=false; }
+    Mod+Control+J { move-window-to-workspace-down; }
+    Mod+Control+K { move-window-to-workspace-up; }
 
     Mod+H { move-column-to-first; }
     Mod+L { move-column-to-last; }
@@ -147,6 +153,7 @@ binds {
     Mod+Shift+Minus { set-window-height "-10%"; }
     Mod+Shift+Equal { set-window-height "+10%"; }
     Mod+Shift+V { toggle-window-floating; }
+    Mod+Ctrl+V { spawn-sh "niriu.sh windo --floating toggle-window-floating"; }
     Mod+V { spawn-sh "
         niriu.sh ids --workspace focused --floating ||
             niri msg action toggle-window-floating
