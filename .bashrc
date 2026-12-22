@@ -149,6 +149,7 @@ long() {
 noslp() { systemd-inhibit --what=handle-lid-switch:sleep:shutdown --why='manual inhibition' sleep infinity; }
 pg() { g "$@" <<<"$(ps -eF --forest | sort)"; }
 slp() { echo mem > /sys/power/state; }
+slow() { taskset -c "$(</sys/devices/cpu_atom/cpus)" "$@"; }
 sume() { [ "$EUID" -ne 0 ] && sudo -E su -p; }
 til() { sleep $(( $(date -d "$*" +%s) - $(date +%s) )); }
 timediff() {
