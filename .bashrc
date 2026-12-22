@@ -192,15 +192,24 @@ webshare() {
     "${command[@]}" &
     sleep 0.1
     w3m -dump http://localhost:8000 | head
-    wait
+    fg > /dev/null
 }
 
 # Filesystem traversal.
 alias b='popd'
+cd() {
+    if [[ $# -eq 0 ]]; then
+        pushd -- "$HOME" || return
+    elif [[ "$1" == "-" && $# -eq 1 ]]; then
+        pushd || return
+    else
+        pushd "$@" || return
+    fi
+}
 ..() {
     local target="${1:-1}"
     if [ "$target" -eq "$target" ] 2>/dev/null; then
-        for(( i = 0; i < target; i++ )); do c .. || return 1; done;
+        for(( i = 0; i < target; i++ )); do cd .. || return 1; done;
         return 0
     else
         target="${PWD%%"$target"*}$target*"
@@ -215,13 +224,7 @@ _..() {
     mapfile -t COMPREPLY < <(printf '%s\n' "${parts[@]}" | g "${COMP_WORDS[COMP_CWORD]}")
 }
 complete -F _.. ..
-c() {
-    local target="${1:-$HOME}"
-    [ "$(pwd)" == "$(readlink -f "$target")" ] && return 0
-    pushd "$target" || return 1
-}
-copy_completion c cd
-mkcd() { mkdir -p "$*"; c "$*" || return 1; }
+mkcd() { mkdir -p "$*"; pushd "$*" || return 1; }
 xs() {
     [ -d "$*" ] 2>/dev/null && pushd "$*" && return
     local search="${*%"${*##*[! ]}"}"
