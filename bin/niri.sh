@@ -22,7 +22,8 @@ LANG=en_US.UTF-8
 EDITOR=vim
 BROWSER=brows
 QT_QPA_PLATFORM=wayland
-export PATH LANG EDITOR BROWSER QT_QPA_PLATFORM
+FZF_DEFAULT_OPTS='--exact --no-sort --bind=ctrl-u:page-up,ctrl-d:page-down,alt-o:print-query,ctrl-o:replace-query'
+export PATH LANG EDITOR BROWSER QT_QPA_PLATFORM FZF_DEFAULT_OPTS
 
 log_dir="$HOME/.local/share/niri/logs"
 mkdir -p "$log_dir"
