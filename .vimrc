@@ -202,6 +202,7 @@ let &t_EI .= "\<Esc>[2 q"
 
 " Mappings
 nnoremap Y y$
+nnoremap L G$
 nnoremap <expr> 0 col('.') - 1 == match(getline('.'), '\S') ? '0' : '^'
 nnoremap <Space> <PageDown>
 nnoremap <Backspace> <PageUp>
