@@ -265,8 +265,8 @@ alias_with_completion lls ll -Sr
 lg() { ll "${2:-.}" | g "$1"; }
 
 # vim.
-# shellcheck disable=SC2086  # We want word splitting here.
-vv() { [ -z "$1" ] && vim -c "normal '0" || vim -p -- ./*$**; } # Open last file or all filenames matching argument.
+# Open last file or all files matching argument recursively.
+vv() { [ -z "$1" ] && vim -c "normal '0" || fd --type f "$*" --exec-batch vim -p --; }
 # shellcheck disable=SC2046  # We want word splitting here.
 vg() { vim -p $(g -lF -- "$*"); } # Open all files containing argument.
 vd() {
