@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+
+import bisect
+import datetime
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+CACHE = Path(os.environ.get('XDG_CACHE_HOME') or HOME / '.cache') / 'sessions-search' / 'index-3.json'
+LIMIT = 200
+DIM, OFF = '\033[2m', '\033[0m'
+
+
+def message_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return '\n'.join(message_text(block.get('text', '')) if isinstance(block, dict) else str(block) for block in content)
+    return '' if content is None else json.dumps(content)
+
+
+def one_line(text):
+    return ' '.join(text.split())
+
+
+def records(path):
+    with open(path, errors='replace') as file:
+        for lineno, line in enumerate(file, 1):
+            try:
+                yield lineno, json.loads(line)
+            except ValueError:
+                continue
+
+
+def messages(agent, rec):
+    if agent == 'reasonix':
+        role = rec.get('role')
+        if role == 'user':
+            text = message_text(rec.get('raw_content') or rec.get('content'))
+            if not text.startswith('<session-context'):
+                yield 'user', text
+        elif role == 'assistant' and rec.get('content'):
+            yield 'assistant', message_text(rec['content'])
+    elif agent == 'claude':
+        kind = rec.get('type')
+        content = (rec.get('message') or {}).get('content')
+        if kind == 'user' and isinstance(content, str):
+            yield 'user', content
+        elif kind == 'assistant':
+            for block in content or []:
+                if isinstance(block, dict) and block.get('type') == 'text':
+                    yield 'assistant', block.get('text') or ''
+    elif agent == 'codex':
+        payload = rec.get('payload') or {}
+        if rec.get('type') != 'response_item' or payload.get('type') != 'message':
+            return
+        text = message_text(payload.get('content'))
+        if payload.get('role') == 'user' and not text.startswith('# AGENTS.md'):
+            yield 'user', text
+        elif payload.get('role') == 'assistant':
+            yield 'assistant', text
+
+
+def record_time(rec):
+    created = rec.get('createdAt')
+    if isinstance(created, (int, float)):
+        return created / 1000
+    stamp = rec.get('timestamp')
+    if isinstance(stamp, str):
+        try:
+            return datetime.datetime.fromisoformat(stamp).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def relative_time(when, now=None):
+    seconds = int((time.time() if now is None else now) - when)
+    for size, unit in ((31557600, 'year'), (2629800, 'month'), (604800, 'week'),
+                       (86400, 'day'), (3600, 'hour'), (60, 'minute')):
+        if seconds >= size:
+            count = seconds // size
+            return f"{count} {unit}{'' if count == 1 else 's'} ago"
+    return 'just now'
+
+
+def reasonix_titles(sessions_dir):
+    try:
+        return json.loads((sessions_dir / '.session-titles.json').read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def slug_dir(path):
+    decoded = '/' + path.parent.parent.name.lstrip('-').replace('-', '/')
+    return decoded if Path(decoded).is_dir() else ''
+
+
+def scan_session(agent, path):
+    session = {'agent': agent, 'id': path.stem, 'dir': '', 'title': '', 'turn_lines': [], 'turn_times': []}
+    for lineno, rec in records(path):
+        if agent == 'codex' and rec.get('type') == 'session_meta':
+            payload = rec.get('payload') or {}
+            session['id'] = payload.get('session_id') or payload.get('id') or session['id']
+            session['dir'] = payload.get('cwd') or ''
+            continue
+        if agent == 'claude':
+            if rec.get('type') == 'ai-title':
+                session['title'] = rec.get('aiTitle') or session['title']
+                continue
+            session['dir'] = rec.get('cwd') or session['dir']
+            session['id'] = rec.get('sessionId') or session['id']
+        for role, text in messages(agent, rec):
+            if role == 'user':
+                session['turn_lines'].append(lineno)
+                session['turn_times'].append(record_time(rec))
+                if not session['title']:
+                    session['title'] = one_line(text)[:100]
+        if agent == 'reasonix' and not session['dir'] and rec.get('role') == 'user':
+            workspace = re.search(r'Current workspace: "([^"]+)"', message_text(rec.get('content')))
+            if workspace:
+                session['dir'] = workspace.group(1)
+    if agent == 'reasonix':
+        session['dir'] = slug_dir(path) or session['dir']
+        session['title'] = (reasonix_titles(path.parent).get(path.name) or {}).get('title') or session['title']
+    fallback = path.stat().st_mtime
+    session['turn_times'] = [moment or fallback for moment in session['turn_times']]
+    return session
+
+
+def agent_of(path):
+    return {'.reasonix': 'reasonix', '.claude': 'claude', '.codex': 'codex'}[path.relative_to(HOME).parts[0]]
+
+
+def session_paths():
+    paths = [path for path in (HOME / '.reasonix' / 'projects').glob('*/sessions/*.jsonl')
+             if not path.name.endswith(('.wire.jsonl', '.events.jsonl', '.adjudication.jsonl'))]
+    paths += (HOME / '.claude' / 'projects').glob('*/*.jsonl')
+    paths += (HOME / '.codex' / 'sessions').rglob('rollout-*.jsonl')
+    return paths
+
+
+def load_sessions():
+    try:
+        cached = json.loads(CACHE.read_text())
+    except (OSError, ValueError):
+        cached = {}
+    sessions = {}
+    for path in session_paths():
+        stat = path.stat()
+        session = cached.get(str(path))
+        if not session or session['mtime'] != stat.st_mtime or session['size'] != stat.st_size:
+            session = scan_session(agent_of(path), path)
+            session['mtime'], session['size'] = stat.st_mtime, stat.st_size
+        sessions[str(path)] = session
+    if sessions != cached:
+        CACHE.parent.mkdir(parents=True, exist_ok=True)
+        CACHE.write_text(json.dumps(sessions))
+    for path, session in sessions.items():
+        session['path'] = path
+        session['placement'] = placement(session['dir'])
+    return sorted(sessions.values(), key=session_time, reverse=True)
+
+
+def turn_count(session):
+    return len(session['turn_lines'])
+
+
+def turn_counter_width(sessions):
+    return len(str(max((turn_count(session) for session in sessions), default=1)))
+
+
+def turn_counter(matched, turns, width):
+    number = str(matched).zfill(width) if matched else '-' * width
+    return f'({number}/{str(turns).zfill(width)})'
+
+
+def turn_of(session, lineno):
+    return bisect.bisect_right(session['turn_lines'], lineno)
+
+
+def turn_time(session, lineno):
+    if not session['turn_times']:
+        return session['mtime']
+    return session['turn_times'][max(turn_of(session, lineno) - 1, 0)]
+
+
+def session_time(session):
+    return session['turn_times'][-1] if session['turn_times'] else session['mtime']
+
+
+def short_title(session):
+    title = one_line(session['title'])
+    if not title:
+        return '(untitled)'
+    return title if len(title) <= 45 else title[:44] + '…'
+
+
+def placement(directory):
+    if not directory:
+        return '?'
+    path = Path(directory)
+    for root in (path, *path.parents):
+        if (root / '.git').exists():
+            relative = path.relative_to(root)
+            return root.name if str(relative) == '.' else f'{root.name} ./{relative}'
+    if path == HOME:
+        return '~'
+    if path.is_relative_to(HOME):
+        return '~/' + str(path.relative_to(HOME))
+    return directory
+
+
+def row_text(session, counter):
+    return f"{session['placement']} {counter} {short_title(session)}"
+
+
+def session_text(session, width):
+    return row_text(session, turn_counter(None, turn_count(session), width))
+
+
+def session_row(session, width):
+    return f"{session_text(session, width)}\t{session['path']}"
+
+
+def match_row(session, lineno, width):
+    counter = turn_counter(turn_of(session, lineno), turn_count(session), width)
+    return f"{row_text(session, counter)}\t{session['path']}:{lineno}"
+
+
+def message_terms(session, width, terms):
+    text = session_text(session, width)
+    return [term for term in terms if not term.search(text)]
+
+
+def resume_command(session):
+    # codex-cli 0.27.0 has no resume-by-id.
+    command = {'reasonix': f"reasonix --resume {session['id']}",
+               'claude': f"claude --resume {session['id']}",
+               'codex': 'codex'}[session['agent']]
+    return f"cd {shlex.quote(session['dir'])} && {command}" if session['dir'] else command
+
+
+def compile_terms(query):
+    terms = []
+    for term in query.split():
+        try:
+            terms.append(re.compile(f'(?i:{term})' if term == term.lower() else f'(?:{term})'))
+        except re.error:
+            return None
+    return terms
+
+
+def snippet(text, patterns, width):
+    hits = [hit for pattern in patterns if (hit := pattern.search(text))]
+    if not hits:
+        return text[:2 * width]
+    first = min(hits, key=lambda hit: hit.start())
+    return text[max(0, first.start() - width):first.end() + width]
+
+
+def highlight(text, patterns):
+    if not patterns:
+        return text
+    combined = '|'.join(pattern.pattern for pattern in patterns)
+    return re.sub(combined, lambda hit: f'\033[1;33m{hit.group()}{OFF}' if hit.group() else '', text)
+
+
+def message_lines(role, text, terms):
+    flat = one_line(text)
+    if not flat:
+        return []
+    return [f'{DIM}── {role} ──{OFF}', highlight(snippet(flat, terms, 300), terms)]
+
+
+def ripgrep_matches(terms, paths):
+    expressions = [argument for term in terms for argument in ('-e', term.pattern)]
+    process = subprocess.Popen(['rg', '--no-heading', '--with-filename', '--line-number', '--threads', '1',
+                                *expressions, '--', *paths],
+                               stdout=subprocess.PIPE, text=True)
+    try:
+        for line in process.stdout:
+            path, _, rest = line.partition(':')
+            number, _, text = rest.partition(':')
+            if number.isdigit():
+                yield path, int(number), text
+    finally:
+        process.kill()
+        process.stdout.close()
+
+
+def conversation_rows(terms, sessions, width):
+    by_path = {session['path']: session for session in sessions}
+    wanted = {session['path']: message_terms(session, width, terms) or terms for session in sessions}
+    rows = {}
+    for path, number, text in ripgrep_matches(terms, by_path):
+        session = by_path[path]
+        key = (path, turn_of(session, number))
+        if key in rows:
+            continue
+        # shortcut: every candidate line of a new turn is JSON-parsed, a one-character query takes a second or two, upgrade to a per-agent prefilter if that bites.
+        try:
+            record = json.loads(text)
+        except ValueError:
+            continue
+        if any(all(term.search(message) for term in wanted[path]) for _, message in messages(session['agent'], record)):
+            rows[key] = turn_time(session, number), match_row(session, number, width)
+    yield from sorted(rows.values(), key=lambda pair: pair[0], reverse=True)[:LIMIT]
+
+
+def matching_rows(terms, sessions, width):
+    for session in sessions:
+        if not message_terms(session, width, terms):
+            yield session_time(session), session_row(session, width)
+    yield from conversation_rows(terms, sessions, width)
+
+
+def find(query):
+    sessions = load_sessions()
+    width = turn_counter_width(sessions)
+    terms = compile_terms(query)
+    if terms is None:
+        return
+    if terms:
+        rows = list(matching_rows(terms, sessions, width))
+    else:
+        rows = [(session_time(session), session_row(session, width)) for session in sessions]
+    for _, row in sorted(rows, key=lambda pair: pair[0], reverse=True):
+        print(row)
+
+
+def find_session(sessions, path):
+    return next((session for session in sessions if session['path'] == path), None)
+
+
+def preview(reference, query):
+    path, _, lineno = reference.partition(':')
+    sessions = load_sessions()
+    session = find_session(sessions, path)
+    if session is None:
+        print(f'not in the index: {path}')
+        return
+    turns = session['turn_lines']
+    if not turns:
+        print(f"{session['agent']} · {relative_time(session['mtime'])}")
+        print()
+        print(f'{DIM}(no conversation text){OFF}')
+        return
+    terms = compile_terms(query) or []
+    wanted = message_terms(session, turn_counter_width(sessions), terms) or terms
+    turn = bisect.bisect_right(turns, int(lineno)) if lineno else 1
+    first = turns[turn - 1]
+    last = turns[turn] - 1 if turn < len(turns) else sys.maxsize
+    lines = []
+    for number, record in records(path):
+        if number < first:
+            continue
+        if number > last:
+            break
+        for role, text in messages(session['agent'], record):
+            lines += message_lines(role, text, wanted)
+    print(f"{session['agent']} · {relative_time(session['turn_times'][turn - 1])}")
+    print()
+    print('\n'.join([f'{DIM}── turn {turn}/{len(turns)} ──{OFF}', *(lines or [f'{DIM}(no conversation text){OFF}'])]))
+
+
+def fzf_argv():
+    me = os.path.abspath(__file__)
+    return ['menu', '--ansi', '--disabled', '--layout=reverse', '--delimiter', '\t', '--with-nth', '1',
+            '--prompt', 'sessions> ',
+            '--header', 'type to search every agent log · enter resumes · alt-w toggles preview wrap',
+            '--bind', f'change:reload(sleep 0.1; {me} find {{q}})',
+            '--bind', 'alt-w:toggle-preview-wrap-word',
+            '--preview', f'{me} preview {{2}} {{q}}',
+            '--preview-window', 'right:50%:wrap-word']
+
+
+def interactive():
+    sessions = load_sessions()
+    width = turn_counter_width(sessions)
+    rows = ''.join(session_row(session, width) + '\n' for session in sessions)
+    result = subprocess.run(fzf_argv(), input=rows, stdout=subprocess.PIPE, text=True)
+    if result.returncode != 0 or '\t' not in result.stdout:
+        return 1
+    picked = result.stdout.rstrip('\n').partition('\t')[2].partition(':')[0]
+    session = find_session(sessions, picked)
+    if session is None:
+        print(f'not in the index: {picked}', file=sys.stderr)
+        return 1
+    print(resume_command(session))
+    return 0
+
+
+def self_check():
+    import tempfile
+
+    samples = {
+        'reasonix': [
+            {'role': 'system', 'content': 'system prompt'},
+            {'role': 'user', 'content': '<session-context version="1">snapshot'},
+            {'role': 'user', 'content': 'Current workspace: "/work/rx"\ninjected', 'raw_content': 'first ask',
+             'createdAt': 1797950000000},
+            {'role': 'assistant', 'content': 'answer', 'tool_calls': [{'arguments': '{"command": "ls"}'}]},
+            {'role': 'tool', 'content': 'tool output'},
+            {'role': 'user', 'content': 'injected', 'raw_content': 'second ask', 'createdAt': 1797952279178},
+        ],
+        'claude': [
+            {'type': 'user', 'sessionId': 'c1', 'cwd': '/work/cl', 'message': {'content': 'first ask'}},
+            {'type': 'ai-title', 'aiTitle': 'Claude title'},
+            {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'answer'}]}},
+            {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'content': [{'type': 'text', 'text': 'out'}]}]}},
+            {'type': 'user', 'sessionId': 'c1', 'cwd': '/work/cl', 'message': {'content': 'second ask'}},
+        ],
+        'codex': [
+            {'type': 'session_meta', 'payload': {'session_id': 'x1', 'cwd': '/work/cx'}},
+            {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+                                                  'content': [{'type': 'input_text', 'text': '# AGENTS.md instructions for /work/cx'}]}},
+            {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+                                                  'content': [{'type': 'input_text', 'text': 'first ask'}]}},
+            {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant',
+                                                  'content': [{'type': 'output_text', 'text': 'answer'}]}},
+            {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+                                                  'content': [{'type': 'input_text', 'text': 'second ask'}]}},
+        ],
+    }
+    expected = {
+        'reasonix': {'id': 'reasonix-sample', 'dir': '/work/rx', 'title': 'first ask', 'turn_lines': [3, 6],
+                     'turn_times': [1797950000.0, 1797952279.178]},
+        'claude': {'id': 'c1', 'dir': '/work/cl', 'title': 'Claude title', 'turn_lines': [1, 5]},
+        'codex': {'id': 'x1', 'dir': '/work/cx', 'title': 'first ask', 'turn_lines': [3, 5]},
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        for agent, sample in samples.items():
+            path = Path(tmp) / agent / 'sessions' / f'{agent}-sample.jsonl'
+            path.parent.mkdir(parents=True)
+            path.write_text(''.join(json.dumps(rec) + '\n' for rec in sample))
+            session = scan_session(agent, path)
+            for key, want in expected[agent].items():
+                assert session[key] == want, (agent, key, session[key], want)
+            assert turn_of(session, session['turn_lines'][-1]) == 2, agent
+            assert len(session['turn_times']) == len(session['turn_lines']), agent
+        repo = Path(tmp) / 'repo'
+        (repo / '.git').mkdir(parents=True)
+        (repo / 'sub').mkdir()
+        assert placement(str(repo / 'sub')) == 'repo ./sub'
+        assert placement(str(repo)) == 'repo'
+        assert placement(str(Path(tmp))) == str(Path(tmp))
+        assert placement(str(HOME)) == '~'
+    assert turn_counter_width([{'turn_lines': [1] * 9}]) == 1
+    assert turn_counter_width([{'turn_lines': [1] * 9}, {'turn_lines': [1] * 142}]) == 3
+    assert turn_counter(7, 142, 3) == '(007/142)'
+    assert turn_counter(None, 9, 1) == '(-/9)'
+    session = {'placement': 'dotfiles ./src', 'title': 'needle', 'turn_lines': []}
+    terms = compile_terms('dotfiles pure')
+    assert [term.pattern for term in terms] == ['(?i:dotfiles)', '(?i:pure)']
+    assert [term.pattern for term in message_terms(session, 2, terms)] == ['(?i:pure)']
+    assert message_terms(session, 2, compile_terms('dotfiles needle')) == []
+    assert compile_terms('^dotfiles')[0].search(session_text(session, 2))
+    assert compile_terms('(unclosed') is None
+    assert '\033[1;33mdot' in highlight('a dot b', compile_terms('dot'))
+    assert 'needle' in snippet('a' * 500 + ' needle', compile_terms('needle'), 5)
+    assert relative_time(0, now=45) == 'just now'
+    assert relative_time(0, now=3 * 3600 + 7) == '3 hours ago'
+    assert relative_time(0, now=86400 * 2 + 5) == '2 days ago'
+    assert record_time({'timestamp': '2026-12-09T17:24:05.069Z'}) is not None
+    sample = {'turn_lines': [3, 6], 'turn_times': [100.0, 200.0], 'mtime': 50}
+    assert turn_of(sample, 4) == 1
+    assert turn_of(sample, 6) == 2
+    assert turn_time(sample, 4) == 100.0
+    assert turn_time(sample, 6) == 200.0
+    assert session_time(sample) == 200.0
+    assert session_time({'turn_lines': [], 'turn_times': [], 'mtime': 50}) == 50
+    print('ok')
+
+
+def main(argv):
+    if not argv:
+        return interactive()
+    command, rest = argv[0], argv[1:]
+    if command == 'find':
+        find(rest[0] if rest else '')
+    elif command == 'preview':
+        preview(rest[0], rest[1] if len(rest) > 1 else '')
+    elif command == 'check':
+        self_check()
+    else:
+        print('usage: sessions | sessions find QUERY | sessions preview REFERENCE [QUERY] | sessions check', file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        os._exit(0)
